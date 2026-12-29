@@ -4,6 +4,7 @@
 声明使用的内容与范围并逐处标注。
 """
 
+import json
 import sys
 import uuid
 from pathlib import Path
@@ -12,7 +13,15 @@ from PIL import Image, ImageOps
 
 from glowline.core import constants as core_constants
 from glowline.core.models import ImageItem, ModuleContext
-from glowline.core.modules import adjust, crop, watermark
+from glowline.core.modules import adjust, collage, crop, watermark
+from glowline.data import (
+    add_history,
+    clear_history,
+    list_history,
+    list_presets,
+    load_preset_modules,
+    save_preset,
+)
 from PySide6.QtCore import QEvent, QSize, QTimer, Qt
 from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
@@ -25,7 +34,9 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QMessageBox,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -211,6 +222,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._build_adjust_group("调色（拼接后）", "after"))
         layout.addWidget(self._build_watermark_group())
         layout.addWidget(self._build_export_group())
+        layout.addWidget(self._build_preset_group())
 
         layout.addStretch(1)
         scroll.setWidget(content)
@@ -376,6 +388,100 @@ class MainWindow(QMainWindow):
         form.addRow("目录路径", self.lbl_export_dir)
         return box
 
+    def _build_preset_group(self) -> QGroupBox:
+        box = QGroupBox("预设与历史")
+        row = QHBoxLayout(box)
+        self.btn_save_preset = QPushButton("保存预设")
+        self.btn_load_preset = QPushButton("加载预设")
+        self.btn_view_history = QPushButton("查看历史")
+        row.addWidget(self.btn_save_preset)
+        row.addWidget(self.btn_load_preset)
+        row.addWidget(self.btn_view_history)
+        self.btn_save_preset.clicked.connect(self._on_save_preset)
+        self.btn_load_preset.clicked.connect(self._on_load_preset)
+        self.btn_view_history.clicked.connect(self._on_view_history)
+        return box
+
+    def _on_save_preset(self):
+        name, ok = QInputDialog.getText(self, "保存预设", "预设名称：")
+        if ok and name.strip():
+            try:
+                save_preset(name.strip(), self.collect_params()["modules"])
+                QMessageBox.information(self, "提示", f"已保存预设「{name.strip()}」")
+            except Exception as exc:
+                QMessageBox.warning(self, "保存失败", str(exc))
+
+    def _on_load_preset(self):
+        presets = list_presets()
+        if not presets:
+            QMessageBox.information(self, "提示", "暂无已保存的预设")
+            return
+        name, ok = QInputDialog.getItem(
+            self, "加载预设", "选择预设：", [p["name"] for p in presets], 0, False
+        )
+        if not ok:
+            return
+        record = next(p for p in presets if p["name"] == name)
+        self._apply_modules(json.loads(record["params_json"]))
+        QMessageBox.information(self, "提示", f"已加载预设「{name}」，逐图覆盖已清空")
+
+    def _apply_modules(self, modules: dict):
+        """从预设恢复全局参数，缺失字段补默认值，per_image 置空（契约 5.4）。"""
+        self._per_image = {}
+        def val(key, field, default):
+            return modules.get(key, {}).get(field, default)
+
+        self.gb_adjust_before.setChecked(bool(val("adjust_before", "enabled", False)))
+        self.sp_brightness_before.setValue(float(val("adjust_before", "brightness", 1.0)))
+        self.sp_contrast_before.setValue(float(val("adjust_before", "contrast", 1.0)))
+        self.sp_saturation_before.setValue(float(val("adjust_before", "saturation", 1.0)))
+        self.gb_crop.setChecked(bool(val("crop", "enabled", False)))
+        self.cb_crop_ratio.setCurrentText(str(val("crop", "ratio", "original")))
+        collage_mod = modules.get("collage", {})
+        self.gb_collage.setChecked(bool(collage_mod.get("enabled", False)))
+        self.cb_collage_mode.setCurrentText(str(collage_mod.get("mode", "grid")))
+        self.sp_collage_rows.setValue(int(collage_mod.get("rows", 2)))
+        self.sp_collage_cols.setValue(int(collage_mod.get("cols", 2)))
+        self.sp_collage_border.setValue(int(collage_mod.get("border", 0)))
+        self.sp_collage_gap.setValue(int(collage_mod.get("gap", 0)))
+        self.sp_collage_radius.setValue(int(collage_mod.get("radius", 0)))
+        self._collage_background = list(collage_mod.get("background", [255, 255, 255]))
+        self._apply_color_button(self.btn_collage_bg, self._collage_background)
+        self.gb_adjust_after.setChecked(bool(val("adjust_after", "enabled", False)))
+        self.sp_brightness_after.setValue(float(val("adjust_after", "brightness", 1.0)))
+        self.sp_contrast_after.setValue(float(val("adjust_after", "contrast", 1.0)))
+        self.sp_saturation_after.setValue(float(val("adjust_after", "saturation", 1.0)))
+        wm = modules.get("watermark", {})
+        self.gb_watermark.setChecked(bool(wm.get("enabled", False)))
+        self.cb_wm_type.setCurrentText(str(wm.get("type", "text")))
+        self.le_wm_text.setText(str(wm.get("text", "")))
+        self._wm_image_path = wm.get("image_path")
+        self.lbl_wm_image.setText(Path(self._wm_image_path).name if self._wm_image_path else "未选择")
+        self.sp_wm_size_ratio.setValue(float(wm.get("size_ratio", 0.06)))
+        self._wm_color = list(wm.get("color", [255, 255, 255]))
+        self._apply_color_button(self.btn_wm_color, self._wm_color)
+        self.sp_wm_opacity.setValue(float(wm.get("opacity", 0.8)))
+        self.sp_wm_rx.setValue(float(wm.get("rx", 0.5)))
+        self.sp_wm_ry.setValue(float(wm.get("ry", 0.5)))
+        export = modules.get("export", {})
+        self.cb_export_format.setCurrentText(str(export.get("format", "JPG")))
+        self.sp_export_quality.setValue(int(export.get("quality", 90)))
+        self.sp_export_compress.setValue(int(export.get("compress_level", 6)))
+        self._export_dir = export.get("output_dir")
+        self.lbl_export_dir.setText(Path(self._export_dir).name if self._export_dir else "默认：原图同级 output")
+
+    def _on_view_history(self):
+        rows = list_history(limit=10)
+        if not rows:
+            QMessageBox.information(self, "提示", "暂无历史任务")
+            return
+        lines = [
+            f"{r['created_at']} | {r['task_type']} | {r['image_count']} 张 | "
+            f"成功 {r['success_count']} / 失败 {r['failure_count']} | {r['status']}"
+            for r in rows
+        ]
+        QMessageBox.information(self, "历史任务（最近 10 条）", "\n".join(lines))
+
     def _choose_watermark_image(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "选择水印图片", "", "图片文件 (*.png *.jpg *.jpeg)"
@@ -490,6 +596,8 @@ class MainWindow(QMainWindow):
             # item_id 在导入时生成，稳定不随排序/删除变化（契约 4.1、5.3）
             item.setData(Qt.UserRole + 1, uuid.uuid4().hex)
             self.file_list.addItem(item)
+        if self.file_list.currentRow() < 0 and self.file_list.count() > 0:
+            self.file_list.setCurrentRow(0)
 
     def checked_sources(self):
         """返回当前勾选参与处理的列表项（用于逐图调色与拼接子集）。"""
@@ -588,52 +696,76 @@ class MainWindow(QMainWindow):
     def on_selection_changed(self, current, previous):
         self._refresh_preview()
 
-    def _refresh_preview(self):
-        item = self.file_list.currentItem()
-        if item is None:
-            self._preview_pixmap = None
-            self.preview_label.setText("暂无图片")
-            return
-
-        path = Path(item.data(Qt.UserRole))
-        try:
+    @staticmethod
+    def _load_items(widget_items) -> list[ImageItem]:
+        items = []
+        for seq, widget_item in enumerate(widget_items, start=1):
+            path = Path(widget_item.data(Qt.UserRole))
             with Image.open(path) as raw:
                 img = ImageOps.exif_transpose(raw)
                 img.load()
+            items.append(
+                ImageItem(
+                    item_id=widget_item.data(Qt.UserRole + 1),
+                    image=img,
+                    source_path=path,
+                    origin_stem=path.stem,
+                    seq=seq,
+                )
+            )
+        return items
 
+    @staticmethod
+    def _apply_module(module, items, key, modules, per_image) -> list[ImageItem]:
+        if not modules[key].get("enabled", False):
+            return items
+        output = []
+        for it in items:
+            merged = {**modules[key], **per_image.get(it.item_id, {}).get(key, {})}
+            ctx = ModuleContext(params_for=lambda _id, mb=merged: mb)
+            output.append(module.run([it], merged, ctx)[0])
+        return output
+
+    def _refresh_preview(self):
+        use_collage = self.collect_params()["modules"]["collage"].get("enabled", False)
+        if use_collage:
+            source_items = self.checked_sources()
+            if not source_items:
+                self._preview_pixmap = None
+                self.preview_label.setText("请勾选至少一张图片")
+                return
+        else:
+            current_item = self.file_list.currentItem()
+            if current_item is None:
+                self._preview_pixmap = None
+                self.preview_label.setText("暂无图片")
+                return
+            source_items = [current_item]
+
+        try:
             all_params = self.collect_params()
             modules = all_params["modules"]
             per_image = all_params["per_image"]
-            item_id = item.data(Qt.UserRole + 1)
-            current = ImageItem(
-                item_id=item_id,
-                image=img,
-                source_path=path,
-                origin_stem=path.stem,
-                seq=1,
-            )
-            # 预览与导出共用 core 模块与水印布局函数（契约 3、7.2）
-            # TODO: C 的 collage 模块就绪后，按固定顺序插入第 3 位
-            pipeline = [
-                ("adjust_before", adjust),
-                ("crop", crop),
-                ("adjust_after", adjust),
-                ("watermark", watermark),
-            ]
-            for key, module in pipeline:
-                block = modules[key]
-                if not block.get("enabled", False):
-                    continue
-                merged_block = {**block, **per_image.get(item_id, {}).get(key, {})}
-                ctx = ModuleContext(params_for=lambda _id, mb=merged_block: mb)
-                current = module.run([current], merged_block, ctx)[0]
 
-            preview_img = current.image
+            items = self._load_items(source_items)
+            # 预览与导出共用 core 模块，固定执行序（契约 3）
+            items = self._apply_module(adjust, items, "adjust_before", modules, per_image)
+            items = self._apply_module(crop, items, "crop", modules, per_image)
+            if use_collage and items:
+                items = collage.run(items, modules["collage"], ModuleContext())
+            items = self._apply_module(adjust, items, "adjust_after", modules, per_image)
+            items = self._apply_module(watermark, items, "watermark", modules, per_image)
+
+            if not items:
+                self._preview_pixmap = None
+                self.preview_label.setText("没有可预览的结果")
+                return
+            preview_img = items[0].image
             preview_img.thumbnail((1600, 1600))
             self._preview_pixmap = self._pil_to_qpixmap(preview_img)
         except Exception as exc:
             self._preview_pixmap = None
-            self.preview_label.setText(f"预览失败：{path.name}\n{exc}")
+            self.preview_label.setText(f"预览失败：{exc}")
             return
         self._update_preview_scaled()
 
