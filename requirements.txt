@@ -1,0 +1,6 @@
+# 光影流水线运行依赖
+# 本地验证环境：Python 3.13.14 / PySide6 6.12.1 / Pillow 13.0.0
+PySide6>=6.7
+Pillow>=10.0
+
+# 运行单元测试时可另装：pip install pytest
